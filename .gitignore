@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+
+# A library's lock file binds nothing for downstream users, and committing it
+# would only hide breakage from dependency drift rather than prevent it. The
+# application that consumes this crate is where a lock belongs.
+Cargo.lock

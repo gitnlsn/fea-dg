@@ -1,0 +1,30 @@
+[package]
+name = "fea-dg"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+repository = "https://github.com/gitnlsn/fea-dg"
+description = "Discontinuous Galerkin solver for a generic conservation equation on triangles"
+keywords = ["fem", "discontinuous-galerkin", "pde", "poisson", "numerical"]
+categories = ["mathematics", "science"]
+readme = "README.md"
+
+[lib]
+name = "fea_dg"
+path = "src/lib.rs"
+
+# The mesher is the only dependency, and it is already wasm-clean (float-cmp and
+# robust, nothing else). The solver core does not go through it -- `from_arrays`
+# is the real ingest path, so unit tests run on hand-built meshes -- but the
+# benchmark suite meshes real domains, so it is a plain dependency rather than an
+# optional one.
+#
+# Pinned to the branch rather than to the crates.io release: this crate uses
+# `orientation_tol` and `DEGENERATE_ELEMENT_EPS`, which postdate 0.1.1, and it
+# relies on the ordering and segment-recovery fixes that made reflex-corner
+# meshing reliable -- the L-shaped benchmark exercises exactly that geometry.
+#
+# Inside the fea-online workspace this is redirected by a `[patch]` entry to the
+# submodule checkout, so a change to the mesher is picked up without a push.
+[dependencies]
+nlsn-delaunay = { git = "https://github.com/gitnlsn/nlsn-delaunay-refine", branch = "harden-mesher" }
