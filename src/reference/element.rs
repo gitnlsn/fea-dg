@@ -33,7 +33,14 @@ pub struct ReferenceElement {
     volume_grad_s: Vec<f64>,
     /// `face_basis[edge]` is `[point][mode]`, flattened.
     face_basis: [Vec<f64>; 3],
+    /// `[corner][mode]`, flattened. The basis at the three corners of the
+    /// reference triangle.
+    vertex_basis: Vec<f64>,
 }
+
+/// The corners of the reference triangle, in the order the mesh lists an
+/// element's vertices. `LOCAL_EDGES` runs `(0,1)`, `(1,2)`, `(2,0)` over these.
+pub const REFERENCE_CORNERS: [[f64; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
 
 impl ReferenceElement {
     /// Tables for a degree-`p` basis, with quadrature exact to `2p + 2`.
@@ -97,6 +104,16 @@ impl ReferenceElement {
             table
         });
 
+        // The corners are not quadrature points and no integral needs them, but
+        // a limiter does: it asks whether the reconstruction stays inside its
+        // neighbours' range, and on a linear polynomial over a triangle the
+        // extremes are at the corners. Tabulated here rather than evaluated per
+        // element per stage because `Dubiner::evaluate` allocates.
+        let mut vertex_basis = vec![0.0; 3 * n_modes];
+        for (corner, &[r, s]) in REFERENCE_CORNERS.iter().enumerate() {
+            basis.evaluate(r, s, &mut vertex_basis[corner * n_modes..(corner + 1) * n_modes]);
+        }
+
         ReferenceElement {
             degree,
             n_modes,
@@ -106,6 +123,7 @@ impl ReferenceElement {
             volume_grad_r,
             volume_grad_s,
             face_basis,
+            vertex_basis,
         }
     }
 
@@ -167,6 +185,15 @@ impl ReferenceElement {
     }
 
     /// Every basis function at point `point` of local edge `edge`.
+    /// The basis at one corner of the reference triangle.
+    ///
+    /// Corner `c` is the element's own vertex `c`, so the value there is
+    /// `sum_m c_m * vertex_basis(c)[m]`. Used by the limiter, which needs the
+    /// extremes of a linear reconstruction and finds them at the corners.
+    pub fn vertex_basis(&self, corner: usize) -> &[f64] {
+        &self.vertex_basis[corner * self.n_modes..(corner + 1) * self.n_modes]
+    }
+
     pub fn face_basis(&self, edge: usize, point: usize) -> &[f64] {
         &self.face_basis[edge][point * self.n_modes..(point + 1) * self.n_modes]
     }

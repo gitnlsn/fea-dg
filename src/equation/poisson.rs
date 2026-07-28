@@ -59,7 +59,7 @@ impl<S> Equation<1> for Poisson<S>
 where
     S: Fn([f64; 2]) -> f64,
 {
-    fn flux(&self, _u: &[f64; 1], q: &[[f64; 2]; 1], _x: [f64; 2]) -> [[f64; 2]; 1] {
+    fn diffusive_flux(&self, _u: &[f64; 1], q: &[[f64; 2]; 1], _x: [f64; 2]) -> [[f64; 2]; 1] {
         [[-self.conductivity * q[0][0], -self.conductivity * q[0][1]]]
     }
 
@@ -98,7 +98,7 @@ impl Default for Laplace {
 }
 
 impl Equation<1> for Laplace {
-    fn flux(&self, _u: &[f64; 1], q: &[[f64; 2]; 1], _x: [f64; 2]) -> [[f64; 2]; 1] {
+    fn diffusive_flux(&self, _u: &[f64; 1], q: &[[f64; 2]; 1], _x: [f64; 2]) -> [[f64; 2]; 1] {
         [[-self.conductivity * q[0][0], -self.conductivity * q[0][1]]]
     }
 
@@ -134,6 +134,30 @@ mod flux {
     #[test]
     fn laplace_has_no_source() {
         assert_eq!(Laplace::new().source([1.0, 2.0], 0.0), [0.0]);
+    }
+
+    /// A diffusive equation leaves the advective half at its default, so the
+    /// total flux the volume term integrates is exactly the diffusive one. This
+    /// is what makes the split a refactor rather than a change of equation.
+    #[test]
+    fn the_total_flux_of_a_purely_diffusive_equation_is_its_diffusive_flux() {
+        let equation = Poisson::with_conductivity(3.0, |_| 0.0);
+        let q = [[2.0, -5.0]];
+        assert_eq!(
+            equation.flux(&[1.5], &q, [0.3, 0.7]),
+            equation.diffusive_flux(&[1.5], &q, [0.3, 0.7])
+        );
+        assert_eq!(equation.advective_flux(&[1.5], [0.3, 0.7]), [[0.0, 0.0]]);
+    }
+
+    /// No advective flux means no characteristic to upwind along, so the
+    /// numerical flux gets no jump term. A non-zero speed here would add
+    /// dissipation to an equation that never asked for any.
+    #[test]
+    fn a_diffusive_equation_carries_no_advective_wave_speed() {
+        let equation = Poisson::new(|_| 0.0);
+        assert_eq!(equation.max_wave_speed(&[1.0], [0.6, -0.8], [0.0, 0.0]), 0.0);
+        assert_eq!(Laplace::new().max_wave_speed(&[1.0], [1.0, 0.0], [0.0, 0.0]), 0.0);
     }
 
     #[test]

@@ -50,7 +50,9 @@ pub mod mesh {
 }
 
 pub mod equation {
+    pub mod advection;
     pub mod equation;
+    pub mod euler;
     pub mod poisson;
 }
 
@@ -58,23 +60,33 @@ pub mod solver {
     pub mod cg;
     pub mod driver;
     pub mod gradient;
+    pub mod limiter;
     pub mod residual;
     pub mod solution;
+    pub mod transient;
 }
 
 pub use crate::solver::{
     cg::CgReport,
     driver::{solve_steady, SteadyOptions},
     residual::LdgOperator,
+    limiter::{Positivity, PositivityLimiter, SlopeLimiter},
     solution::Solution,
+    transient::{
+        no_limiting, solve_transient, stable_time_step, TransientOptions, TransientReport,
+    },
 };
 
 pub use crate::equation::{
+    advection::{LinearAdvection, Transport},
+    euler::{Euler, Inflow, Outflow, Primitive, Regime, SlipWall, SteadyInflow},
     equation::Equation,
     poisson::{Laplace, Poisson},
 };
 pub use crate::mesh::{
-    boundary::{BoundaryCondition, BoundaryMap, Dirichlet, Neumann, Robin},
+    boundary::{
+        BoundaryCondition, BoundaryMap, Dirichlet, Neumann, Robin, SupersonicInflow, Transmissive,
+    },
     dg_mesh::{DgMesh, ElementGeometry, MeshError},
     faces::Face,
 };

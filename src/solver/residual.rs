@@ -22,16 +22,41 @@
 //!
 //! ## The flux, and why it is not an average
 //!
-//! `Jhat` is taken wholly from the side [`recover`] did *not* take `uhat` from,
-//! plus a jump penalty:
+//! The diffusive part of `Jhat` is taken wholly from the side [`recover`] did
+//! *not* take `uhat` from, plus a jump penalty:
 //!
 //! ```text
-//! Jhat . n  =  J_right . n  +  eta (u_left - u_right)
+//! Jhat_diff . n  =  J_diff_right . n  +  eta (u_left - u_right)
 //! ```
 //!
 //! Alternating the two -- rather than averaging both -- is what makes LDG stable
 //! with a compact stencil. Averaging both would give a scheme that is consistent
 //! but not coercive, and its solution would not converge.
+//!
+//! ## The advective flux, and why it *is* an average
+//!
+//! The advective part gets the opposite treatment: a centred average plus a jump
+//! term scaled by the wave speed, which is the local Lax-Friedrichs (Rusanov)
+//! flux.
+//!
+//! ```text
+//! Jhat_adv . n  =  (J_adv_left + J_adv_right) . n / 2  +  lambda (u_left - u_right) / 2
+//! ```
+//!
+//! The centred part alone is the unstable scheme -- it is the discrete analogue
+//! of a central difference on a transport equation, and it grows without bound.
+//! The jump term is what makes it upwind: at `lambda = |d(J.n)/du|` the two
+//! combine into taking the flux wholly from whichever side the characteristics
+//! come from, algebraically and with no branch. That is why
+//! [`Equation::max_wave_speed`] must be that derivative exactly rather than a
+//! safe bound over it; anything larger is a scheme that still converges, at a
+//! rate a convergence test will not notice, to a slightly smeared answer -- and
+//! at a boundary where a value was prescribed, to the wrong answer entirely.
+//!
+//! The two halves take opposite treatments because they are opposite operators.
+//! Diffusion has no direction, so a stable scheme has to *choose* one and
+//! alternate; advection has nothing but a direction, so a stable scheme has to
+//! follow it.
 //!
 //! The penalty's sign is the one detail here worth stating explicitly, because
 //! both signs look equally plausible written down and only one is stable. Since
@@ -178,6 +203,10 @@ impl<'a, const N: usize, E: Equation<N>> LdgOperator<'a, N, E> {
         self.reference
     }
 
+    pub fn equation(&self) -> &E {
+        self.equation
+    }
+
     /// The time at which boundary data and sources are sampled. Only meaningful
     /// once a transient path exists; steady solves leave it at zero.
     pub fn set_time(&mut self, time: f64) {
@@ -192,6 +221,35 @@ impl<'a, const N: usize, E: Equation<N>> LdgOperator<'a, N, E> {
         // every sign inside `spatial` keeps one routine serving both roles.
         for value in out.iter_mut() {
             *value = -*value;
+        }
+    }
+
+    /// `du/dt`: the whole right-hand side of the semi-discrete system, with the
+    /// mass matrix already inverted.
+    ///
+    /// This is the third of the three things [`spatial`](Self::spatial) can
+    /// produce, and the only one a time step wants. Where [`apply`](Self::apply)
+    /// and [`right_hand_side`](Self::right_hand_side) split the affine form into
+    /// a linear operator and a constant so that conjugate gradient has something
+    /// symmetric to work on, a time step wants them back together -- and would
+    /// be wrong to reassemble them as `-apply + right_hand_side`, because that
+    /// split only exists for a flux that is linear in the solution. Evaluating
+    /// the affine form directly is the same answer for advection and the only
+    /// correct one for Euler.
+    ///
+    /// The mass matrix is `detJ * I`, so inverting it is one divide per
+    /// coefficient. Allocates nothing: this runs once per Runge-Kutta stage,
+    /// three times per step, across as many steps as the CFL condition demands.
+    pub fn rate(&mut self, solution: &[f64], out: &mut [f64]) {
+        self.spatial(solution, true, out);
+        self.add_source(out);
+
+        let stride = self.reference.n_modes() * N;
+        for element in 0..self.mesh.n_elements() {
+            let inverse = 1.0 / self.mesh.geometry(element).det_jacobian;
+            for value in &mut out[element * stride..(element + 1) * stride] {
+                *value *= inverse;
+            }
         }
     }
 
@@ -363,7 +421,8 @@ impl<'a, const N: usize, E: Equation<N>> LdgOperator<'a, N, E> {
                         let exterior = trace::<N>(solution, n_modes, right, basis_right);
                         let exterior_q =
                             gradient_trace::<N>(&self.gradient, n_modes, right, basis_right);
-                        let exterior_flux = self.equation.flux(&exterior, &exterior_q, position);
+                        let exterior_flux =
+                            self.equation.diffusive_flux(&exterior, &exterior_q, position);
 
                         // Alternating: `uhat` came from the left, so `Jhat`
                         // comes from the right.
@@ -373,6 +432,13 @@ impl<'a, const N: usize, E: Equation<N>> LdgOperator<'a, N, E> {
                                 + exterior_flux[variable][1] * face.normal[1]
                                 + penalty * (interior[variable] - exterior[variable]);
                         }
+                        self.add_advective_flux(
+                            &interior,
+                            &exterior,
+                            position,
+                            face.normal,
+                            &mut numerical,
+                        );
                         (numerical, Some(basis_right), Some(right))
                     }
                     None => {
@@ -384,7 +450,8 @@ impl<'a, const N: usize, E: Equation<N>> LdgOperator<'a, N, E> {
                         } else {
                             [0.0; N]
                         };
-                        let interior_flux = self.equation.flux(&interior, &interior_q, position);
+                        let interior_flux =
+                            self.equation.diffusive_flux(&interior, &interior_q, position);
 
                         let mut numerical = [0.0; N];
                         for variable in 0..N {
@@ -399,12 +466,24 @@ impl<'a, const N: usize, E: Equation<N>> LdgOperator<'a, N, E> {
                                     + interior_flux[variable][1] * face.normal[1]
                                     + penalty * (interior[variable] - target)
                             } else {
-                                // Neumann and Robin state the flux directly:
-                                // alpha u + beta (J . n) = g.
+                                // Neumann and Robin state the *diffusive* flux
+                                // directly: alpha u + beta (J_diff . n) = g. The
+                                // advective flux is not free to be prescribed
+                                // and is added below.
                                 (prescribed[variable] - alpha[variable] * interior[variable])
                                     / beta[variable]
                             };
                         }
+                        // The ghost carries the whole hyperbolic content of the
+                        // condition; the numerical flux does the rest.
+                        let exterior = condition.exterior(&interior, &prescribed, face.normal);
+                        self.add_advective_flux(
+                            &interior,
+                            &exterior,
+                            position,
+                            face.normal,
+                            &mut numerical,
+                        );
                         (numerical, None, None)
                     }
                 };
@@ -433,6 +512,43 @@ impl<'a, const N: usize, E: Equation<N>> LdgOperator<'a, N, E> {
             if face.is_boundary() {
                 boundary_index += 1;
             }
+        }
+    }
+
+    /// Adds the local Lax-Friedrichs advective flux to a numerical flux already
+    /// carrying its diffusive part.
+    ///
+    /// Added rather than assigned, and called after the diffusive terms are in
+    /// place, so that an equation with no advective part accumulates a literal
+    /// zero onto an unchanged expression. That keeps the Poisson path not merely
+    /// equivalent but identical, down to the order the floating-point additions
+    /// happen in.
+    #[inline]
+    fn add_advective_flux(
+        &self,
+        interior: &[f64; N],
+        exterior: &[f64; N],
+        position: [f64; 2],
+        normal: [f64; 2],
+        numerical: &mut [f64; N],
+    ) {
+        let inside = self.equation.advective_flux(interior, position);
+        let outside = self.equation.advective_flux(exterior, position);
+        // The larger of the two states' speeds. A single upwind direction does
+        // not exist for a nonlinear flux -- the characteristics on the two sides
+        // can point at each other, which is what a shock is -- so the jump term
+        // is sized by whichever side moves fastest.
+        let speed = self
+            .equation
+            .max_wave_speed(interior, normal, position)
+            .max(self.equation.max_wave_speed(exterior, normal, position));
+
+        for variable in 0..N {
+            let centred = 0.5
+                * ((inside[variable][0] + outside[variable][0]) * normal[0]
+                    + (inside[variable][1] + outside[variable][1]) * normal[1]);
+            let jump = 0.5 * speed * (interior[variable] - exterior[variable]);
+            numerical[variable] += centred + jump;
         }
     }
 
@@ -468,4 +584,160 @@ impl<'a, const N: usize, E: Equation<N>> LdgOperator<'a, N, E> {
 /// aspect ratio -- which is exactly when a mis-sized penalty starts to matter.
 fn element_scale(mesh: &DgMesh, element: usize, face_length: f64) -> f64 {
     mesh.geometry(element).det_jacobian / 2.0 / face_length
+}
+
+#[cfg(test)]
+mod numerical_flux {
+    use super::*;
+    use crate::equation::advection::Transport;
+    use crate::equation::poisson::Poisson;
+    use crate::mesh::boundary::Dirichlet;
+    use crate::mesh::dg_mesh::structured_rectangle;
+    use crate::reference::element::ReferenceElement;
+
+    /// Runs `body` with an operator over a trivial mesh. The mesh is irrelevant
+    /// to everything tested here -- `add_advective_flux` reads only the equation
+    /// -- but the operator cannot be built without one.
+    fn with_operator<E, F>(equation: &E, body: F)
+    where
+        E: Equation<1>,
+        F: FnOnce(&LdgOperator<'_, 1, E>),
+    {
+        let mesh = structured_rectangle([0.0, 0.0], [1.0, 1.0], 1, 1);
+        let reference = ReferenceElement::new(1);
+        let condition = Dirichlet(|_: [f64; 2], _: [f64; 2], _: f64| [0.0]);
+        let conditions: Vec<&dyn BoundaryCondition<1>> = vec![&condition];
+        let map = BoundaryMap::uniform(&mesh, 0);
+        let operator = LdgOperator::new(&mesh, &reference, equation, &map, conditions);
+        body(&operator);
+    }
+
+    /// The claim the whole boundary treatment rests on: for a scalar flux `a u`
+    /// with the wave speed taken as `|a . n|` exactly, the Lax-Friedrichs flux
+    /// against a ghost state *is* upwinding. It takes the interior trace where
+    /// the flow leaves and the ghost where it enters, algebraically, with no
+    /// branch anywhere in the code.
+    ///
+    /// Swept right around the circle so both signs of `a . n` are covered many
+    /// times over, and through the two normals square to the flow where `a . n`
+    /// changes sign.
+    #[test]
+    fn the_local_lax_friedrichs_flux_reduces_to_upwinding_against_a_ghost_state() {
+        let velocity = [3.0, 4.0];
+        let equation = Transport::new(velocity);
+        let (interior, ghost) = (2.5, -1.25);
+
+        with_operator(&equation, |operator| {
+            for step in 0..64 {
+                let angle = std::f64::consts::TAU * step as f64 / 64.0;
+                let normal = [angle.cos(), angle.sin()];
+                let projected = velocity[0] * normal[0] + velocity[1] * normal[1];
+
+                let mut numerical = [0.0];
+                operator.add_advective_flux(
+                    &[interior],
+                    &[ghost],
+                    [0.0, 0.0],
+                    normal,
+                    &mut numerical,
+                );
+
+                // Outflow takes the interior, inflow takes the ghost.
+                let upwind = if projected >= 0.0 { interior } else { ghost };
+                let expected = projected * upwind;
+                assert!(
+                    (numerical[0] - expected).abs() < 1e-13,
+                    "at angle {angle}: a . n = {projected}, flux {} but upwinding gives {expected}",
+                    numerical[0]
+                );
+            }
+        });
+    }
+
+    /// The other half of the same claim, and the one that makes an outflow wall
+    /// usable: when the ghost is the interior trace, the boundary contributes
+    /// exactly the interior flux and the jump term vanishes, whichever way the
+    /// flow points. A Neumann or Robin face gets this ghost by default, so such
+    /// a face never reflects.
+    #[test]
+    fn a_ghost_state_equal_to_the_interior_makes_the_boundary_transparent() {
+        let velocity = [-1.5, 0.75];
+        let equation = Transport::new(velocity);
+        let interior = 3.75;
+
+        with_operator(&equation, |operator| {
+            for step in 0..32 {
+                let angle = std::f64::consts::TAU * step as f64 / 32.0;
+                let normal = [angle.cos(), angle.sin()];
+                let projected = velocity[0] * normal[0] + velocity[1] * normal[1];
+
+                let mut numerical = [0.0];
+                operator.add_advective_flux(
+                    &[interior],
+                    &[interior],
+                    [0.0, 0.0],
+                    normal,
+                    &mut numerical,
+                );
+                assert!(
+                    (numerical[0] - projected * interior).abs() < 1e-14,
+                    "a transparent face at angle {angle} contributed {}",
+                    numerical[0]
+                );
+            }
+        });
+    }
+
+    /// An inflated wave speed still gives a stable, convergent scheme, so no
+    /// convergence test would catch it -- but on a face carrying prescribed data
+    /// it is a different boundary condition. This pins the size of the error so
+    /// the reason for the exactness requirement is written down as arithmetic
+    /// rather than only as prose.
+    #[test]
+    fn an_inflated_wave_speed_drags_an_outflow_trace_toward_its_prescribed_data() {
+        struct Inflated(f64);
+        impl Equation<1> for Inflated {
+            fn advective_flux(&self, u: &[f64; 1], _x: [f64; 2]) -> [[f64; 2]; 1] {
+                [[u[0], 0.0]]
+            }
+            fn max_wave_speed(&self, _u: &[f64; 1], _n: [f64; 2], _x: [f64; 2]) -> f64 {
+                self.0
+            }
+            fn diffusivity(&self) -> f64 {
+                0.0
+            }
+        }
+
+        let normal = [1.0, 0.0];
+        let (interior, ghost) = (1.0, 0.0);
+
+        // Exact: a . n = 1, outflow, so the data is ignored entirely.
+        with_operator(&Inflated(1.0), |operator| {
+            let mut numerical = [0.0];
+            operator.add_advective_flux(&[interior], &[ghost], [0.0, 0.0], normal, &mut numerical);
+            assert!((numerical[0] - interior).abs() < 1e-15);
+        });
+
+        // Inflated by one: the excess is (lambda - |a.n|)(u - ghost)/2.
+        with_operator(&Inflated(2.0), |operator| {
+            let mut numerical = [0.0];
+            operator.add_advective_flux(&[interior], &[ghost], [0.0, 0.0], normal, &mut numerical);
+            assert!((numerical[0] - (interior + 0.5)).abs() < 1e-15);
+        });
+    }
+
+    /// A purely diffusive equation must accumulate a literal zero, so the
+    /// Poisson path is not merely equivalent to what it was but identical.
+    /// Exact equality, not a tolerance: a tolerance would let a small spurious
+    /// term through, and a small spurious term in the flux is exactly what would
+    /// move a convergence constant without moving a rate.
+    #[test]
+    fn a_zero_wave_speed_reproduces_the_diffusive_flux_exactly() {
+        let equation = Poisson::with_conductivity(2.5, |_| 0.0);
+        with_operator(&equation, |operator| {
+            let mut numerical = [7.25];
+            operator.add_advective_flux(&[3.0], &[-4.0], [0.5, 0.5], [0.6, -0.8], &mut numerical);
+            assert_eq!(numerical, [7.25]);
+        });
+    }
 }

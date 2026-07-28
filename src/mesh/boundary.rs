@@ -13,6 +13,37 @@
 //! precisely the thing that is hardest to notice being wrong: it still converges,
 //! just not to the right answer.
 //!
+//! ## `J` in that relation is the *diffusive* flux
+//!
+//! Read literally the relation constrains the total flux, and for a purely
+//! diffusive equation the two readings coincide -- which is the only case that
+//! existed when it was written. They stop coinciding as soon as an equation has
+//! an advective part, and taking the relation literally then double-counts it:
+//! the residual imposes the relation by *replacing* the whole numerical flux, so
+//! a scheme that also upwinds the advective part imposes `total = advective +
+//! total`.
+//!
+//! So `beta` scales the diffusive normal flux only. The advective flux is never
+//! prescribed here, because on a hyperbolic problem it is not free to be: it is
+//! whatever the characteristics crossing the boundary carry, which is what
+//! [`BoundaryCondition::exterior`] states instead.
+//!
+//! ## Hyperbolic conditions are ghost states, not coefficients
+//!
+//! `alpha u + beta (J . n) = g` cannot express a reflecting wall, and no choice
+//! of coefficients makes it. What a hyperbolic boundary needs is the state on
+//! the far side of the face -- the *ghost* -- which then goes through the same
+//! numerical flux an interior face uses, so information leaves along outgoing
+//! characteristics and enters along incoming ones without anything having to
+//! work out which is which.
+//!
+//! [`BoundaryCondition::exterior`] supplies it, and its default derives the
+//! ghost from the coefficients: the prescribed value where the condition fixes
+//! `u`, the interior trace where it does not. That default is what makes
+//! Dirichlet data behave as inflow data and a flux condition behave as an
+//! outflow, so the three existing conditions gain hyperbolic behaviour without
+//! restating anything. A wall overrides it.
+//!
 //! ## Tags, not closures
 //!
 //! Faces are not handed a condition directly. A classifier runs once, producing
@@ -40,6 +71,41 @@ pub trait BoundaryCondition<const N: usize> {
     /// `grad u . n` from a known solution needs to know which way `n` points, and
     /// on an unstructured mesh the caller has no other way to find out.
     fn value(&self, x: [f64; 2], normal: [f64; 2], t: f64) -> [f64; N];
+
+    /// The state just outside the boundary face -- the ghost -- which feeds the
+    /// advective numerical flux.
+    ///
+    /// `prescribed` is this condition's own [`value`](Self::value), already
+    /// evaluated. It is passed in rather than recomputed because the residual
+    /// zeroes it when it needs a linear operator rather than an affine one, and
+    /// a ghost built from data the caller has just suppressed would put that
+    /// data back.
+    ///
+    /// The default derives the ghost from the coefficients: where the condition
+    /// fixes `u` it is the prescribed value, and where it fixes a flux it is the
+    /// interior trace. For a scalar advective flux with an exact wave speed that
+    /// is exactly right at both ends -- the numerical flux then reduces to the
+    /// prescribed value at inflow and to the interior trace at outflow, so an
+    /// outflow face is transparent and an inflow face carries the data, with no
+    /// test on the direction of the flow anywhere.
+    ///
+    /// A condition whose whole content is a ghost -- a reflecting wall -- has no
+    /// useful coefficients and overrides this instead.
+    fn exterior(
+        &self,
+        interior: &[f64; N],
+        prescribed: &[f64; N],
+        _normal: [f64; 2],
+    ) -> [f64; N] {
+        let (alpha, beta) = self.coefficients();
+        let mut ghost = *interior;
+        for variable in 0..N {
+            if beta[variable] == 0.0 {
+                ghost[variable] = prescribed[variable] / alpha[variable];
+            }
+        }
+        ghost
+    }
 }
 
 /// Prescribed solution: `u = g`.
@@ -155,6 +221,63 @@ where
 
     fn value(&self, x: [f64; 2], normal: [f64; 2], t: f64) -> [f64; N] {
         (self.value)(x, normal, t)
+    }
+}
+
+/// An open boundary: whatever reaches it leaves, and nothing comes back.
+///
+/// The ghost is the interior trace, so the numerical flux takes everything from
+/// inside the domain and the face is transparent. That is the correct treatment
+/// wherever every characteristic is outgoing -- a supersonic outflow, or the
+/// downstream end of a shock tube.
+///
+/// It is *not* correct where a characteristic comes in, and on a subsonic
+/// outflow one does: the acoustic wave running upstream needs a condition, and
+/// this gives it none. The consequence is a partial reflection at the boundary
+/// rather than an instability, so it looks like a weak wave coming back off an
+/// open end. Naming that here because the picture is the only warning.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Transmissive;
+
+impl<const N: usize> BoundaryCondition<N> for Transmissive {
+    fn coefficients(&self) -> ([f64; N], [f64; N]) {
+        ([0.0; N], [1.0; N])
+    }
+
+    fn value(&self, _x: [f64; 2], _normal: [f64; 2], _t: f64) -> [f64; N] {
+        [0.0; N]
+    }
+}
+
+/// A boundary where every characteristic points inward, so the whole state is
+/// prescribed.
+///
+/// Correct only where the inflow is supersonic. At a subsonic inflow one
+/// characteristic runs back out of the domain and fixing all `N` variables
+/// over-determines the problem; the scheme stays stable and the solution near
+/// the boundary is not the one that was asked for.
+///
+/// Mechanically this is [`Dirichlet`] with a constant value, and it is a
+/// separate type because the two say different things: `Dirichlet` names how the
+/// condition is imposed, this names when it is valid.
+#[derive(Debug, Clone, Copy)]
+pub struct SupersonicInflow<const N: usize> {
+    pub state: [f64; N],
+}
+
+impl<const N: usize> SupersonicInflow<N> {
+    pub fn new(state: [f64; N]) -> Self {
+        SupersonicInflow { state }
+    }
+}
+
+impl<const N: usize> BoundaryCondition<N> for SupersonicInflow<N> {
+    fn coefficients(&self) -> ([f64; N], [f64; N]) {
+        ([1.0; N], [0.0; N])
+    }
+
+    fn value(&self, _x: [f64; 2], _normal: [f64; 2], _t: f64) -> [f64; N] {
+        self.state
     }
 }
 
@@ -298,5 +421,54 @@ mod conditions {
     #[should_panic(expected = "has no boundary condition")]
     fn a_robin_condition_with_both_coefficients_zero_is_rejected() {
         Robin::new([0.0], [0.0], |_: [f64; 2], _: [f64; 2], _: f64| [0.0]);
+    }
+
+    /// A condition that fixes `u` is an inflow condition: its ghost is the value
+    /// it prescribes, divided through by `alpha` so that a scaled Dirichlet
+    /// condition still names the same state.
+    #[test]
+    fn a_condition_that_fixes_the_solution_puts_the_prescribed_value_in_the_ghost() {
+        let dirichlet = Dirichlet(|_: [f64; 2], _: [f64; 2], _: f64| [5.0]);
+        assert_eq!(dirichlet.exterior(&[1.0], &[5.0], [1.0, 0.0]), [5.0]);
+
+        // alpha = 2 states 2u = g, so the ghost is g/2.
+        let scaled = Robin::new([2.0], [0.0], |_: [f64; 2], _: [f64; 2], _: f64| [5.0]);
+        assert_eq!(scaled.exterior(&[1.0], &[5.0], [1.0, 0.0]), [2.5]);
+    }
+
+    /// A condition that fixes a flux says nothing about the state, so its ghost
+    /// is the interior trace and the face is transparent to whatever the flow
+    /// carries out through it.
+    #[test]
+    fn a_condition_that_fixes_a_flux_puts_the_interior_trace_in_the_ghost() {
+        let neumann = Neumann(|_: [f64; 2], _: [f64; 2], _: f64| [9.0]);
+        assert_eq!(neumann.exterior(&[1.75], &[9.0], [1.0, 0.0]), [1.75]);
+
+        let robin = Robin::absorbing([3.0], |_: [f64; 2], _: [f64; 2], _: f64| [9.0]);
+        assert_eq!(robin.exterior(&[1.75], &[9.0], [1.0, 0.0]), [1.75]);
+    }
+
+    /// The residual zeroes the prescribed data when it wants a linear operator
+    /// rather than an affine one. The ghost has to follow, or the data it just
+    /// suppressed comes back in through the advective flux.
+    #[test]
+    fn suppressing_the_prescribed_data_suppresses_it_in_the_ghost_too() {
+        let dirichlet = Dirichlet(|_: [f64; 2], _: [f64; 2], _: f64| [5.0]);
+        assert_eq!(dirichlet.exterior(&[1.0], &[0.0], [1.0, 0.0]), [0.0]);
+    }
+
+    /// Variables are independent: a system may fix some components and leave
+    /// others to the flow, and each takes its own branch.
+    #[test]
+    fn each_variable_gets_its_own_ghost() {
+        let mixed = Robin::new(
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            |_: [f64; 2], _: [f64; 2], _: f64| [7.0, 8.0, 9.0],
+        );
+        assert_eq!(
+            mixed.exterior(&[1.0, 2.0, 3.0], &[7.0, 8.0, 9.0], [1.0, 0.0]),
+            [7.0, 2.0, 9.0]
+        );
     }
 }
