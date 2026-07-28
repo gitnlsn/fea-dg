@@ -20,9 +20,10 @@ d/dt ∫_K u φ_m  +  ∮_∂K φ_m Ĵ·n  =  ∫_K J·∇φ_m  +  ∫_K s φ_m
 
 ## Status
 
-Steady diffusive problems — Poisson — are implemented and validated. The
-transient hyperbolic path and solid stress–strain are not yet written; the
-`Equation` trait is shaped so they are additions rather than a rewrite.
+Steady diffusive problems — Poisson — and the transient hyperbolic path —
+linear advection and compressible Euler — are implemented and validated. Solid
+stress–strain is not yet written; the `Equation` trait is shaped so it is an
+addition rather than a rewrite.
 
 | | |
 |---|---|
@@ -30,8 +31,12 @@ transient hyperbolic path and solid stress–strain are not yet written; the
 | Basis | orthonormal modal (Dubiner), degree 0–n |
 | Diffusion | LDG with alternating fluxes and a jump penalty |
 | Boundaries | Dirichlet, Neumann, Robin |
+| Advection | local Lax-Friedrichs, exactly upwind at the exact wave speed |
 | Steady solve | matrix-free preconditioned conjugate gradient |
-| Transient | not yet |
+| Transient | SSP-RK3, CFL from the inradius, limited every stage |
+| Systems | Euler at `N = 4` |
+| Gas boundaries | slip wall, transmissive, characteristic inflow and outflow |
+| Limiting | slope limiter over vertex neighbours, plus Zhang-Shu positivity |
 
 ## Why it needs no linear algebra library
 
