@@ -63,10 +63,16 @@ pub struct CgReport {
 /// the null direction out of the residual at every step keeps the iteration in
 /// the orthogonal complement, where the operator *is* definite, and pins the
 /// answer to the zero-mean representative.
+/// It holds a *basis*, not a single vector, because the dimension is a property
+/// of the equation rather than of the method. A scalar diffusion problem under
+/// pure Neumann data is undetermined in one direction, the constant; a solid
+/// under pure traction data is undetermined in three, two translations and a
+/// rotation, and projecting out only one of them leaves CG facing an operator
+/// that is still singular.
 #[derive(Debug, Clone)]
 pub struct NullSpace {
-    /// Normalised null vector.
-    direction: Vec<f64>,
+    /// Orthonormal basis of the null space.
+    directions: Vec<Vec<f64>>,
 }
 
 impl NullSpace {
@@ -80,25 +86,79 @@ impl NullSpace {
         for element in 0..n_elements {
             direction[(element * n_modes) * N + variable] = 1.0;
         }
-        let norm = (direction.iter().map(|value| value * value).sum::<f64>()).sqrt();
-        for value in &mut direction {
-            *value /= norm;
+        NullSpace {
+            directions: vec![normalised(direction)],
         }
-        NullSpace { direction }
     }
 
-    /// Removes the null component from `vector`.
+    /// An orthonormal basis for the span of `candidates`.
+    ///
+    /// Modified Gram-Schmidt, and a candidate the others already contain is
+    /// dropped rather than kept as a near-zero direction -- a caller supplying a
+    /// dependent set has stated a span, not a basis, and normalising numerical
+    /// noise would project out an arbitrary direction.
+    ///
+    /// The Euclidean inner product is the right one here and not an
+    /// approximation to the L2 one: `A` is symmetric, so its range is the
+    /// Euclidean orthogonal complement of its null space, which is exactly the
+    /// subspace conjugate gradient must be confined to.
+    ///
+    /// # Panics
+    /// If the candidates differ in length, or if none survives.
+    pub fn from_directions(candidates: Vec<Vec<f64>>) -> Self {
+        assert!(!candidates.is_empty(), "a null space needs a direction");
+        let length = candidates[0].len();
+
+        let mut directions: Vec<Vec<f64>> = Vec::with_capacity(candidates.len());
+        for mut candidate in candidates {
+            assert_eq!(
+                candidate.len(),
+                length,
+                "null space directions have different lengths"
+            );
+            let scale = norm(&candidate);
+            for existing in &directions {
+                let overlap = dot(existing, &candidate);
+                for (value, component) in candidate.iter_mut().zip(existing) {
+                    *value -= overlap * component;
+                }
+            }
+            // Relative to the candidate's own size, so the test is the same test
+            // whatever the modes were scaled by.
+            if norm(&candidate) > 1e-10 * scale {
+                directions.push(normalised(candidate));
+            }
+        }
+
+        assert!(
+            !directions.is_empty(),
+            "every null space candidate was dependent on the others"
+        );
+        NullSpace { directions }
+    }
+
+    /// How many independent directions the operator is undetermined in.
+    pub fn dimension(&self) -> usize {
+        self.directions.len()
+    }
+
+    /// Removes every null component from `vector`.
     pub fn project_out(&self, vector: &mut [f64]) {
-        let overlap: f64 = self
-            .direction
-            .iter()
-            .zip(vector.iter())
-            .map(|(d, v)| d * v)
-            .sum();
-        for (value, component) in vector.iter_mut().zip(&self.direction) {
-            *value -= overlap * component;
+        for direction in &self.directions {
+            let overlap = dot(direction, vector);
+            for (value, component) in vector.iter_mut().zip(direction) {
+                *value -= overlap * component;
+            }
         }
     }
+}
+
+fn normalised(mut direction: Vec<f64>) -> Vec<f64> {
+    let scale = norm(&direction);
+    for value in &mut direction {
+        *value /= scale;
+    }
+    direction
 }
 
 /// Solves `A x = b` by preconditioned conjugate gradient.
@@ -398,9 +458,7 @@ mod conjugate_gradient {
             out[1] = 0.0;
             out[2] = 5.0 * x[2];
         };
-        let null = NullSpace {
-            direction: vec![0.0, 1.0, 0.0],
-        };
+        let null = NullSpace::from_directions(vec![vec![0.0, 1.0, 0.0]]);
 
         let mut solution = vec![0.0; 3];
         // The right-hand side deliberately has a component along the null
@@ -419,6 +477,77 @@ mod conjugate_gradient {
         assert!((solution[0] - 2.0).abs() < 1e-12);
         assert!(solution[1].abs() < 1e-12, "null component survived");
         assert!((solution[2] - 2.0).abs() < 1e-12);
+    }
+
+    /// A null space of more than one direction: the operator here has a
+    /// two-dimensional one, which is the situation a solid under pure traction
+    /// data is in and which a single-direction projection cannot handle.
+    #[test]
+    fn a_multiply_singular_operator_converges_once_every_direction_is_projected_out() {
+        let apply = |x: &[f64], out: &mut [f64]| {
+            out[0] = 2.0 * x[0];
+            out[1] = 0.0;
+            out[2] = 0.0;
+            out[3] = 5.0 * x[3];
+        };
+        let null = NullSpace::from_directions(vec![
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+        ]);
+        assert_eq!(null.dimension(), 2);
+
+        let mut solution = vec![0.0; 4];
+        let report = solve(
+            apply,
+            &[4.0, 9.0, -3.0, 10.0],
+            &mut solution,
+            &Identity,
+            Some(&null),
+            1e-13,
+            50,
+        );
+
+        assert!(report.converged, "{report:?}");
+        assert!((solution[0] - 2.0).abs() < 1e-12);
+        assert!(solution[1].abs() < 1e-12, "null component survived");
+        assert!(solution[2].abs() < 1e-12, "null component survived");
+        assert!((solution[3] - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_null_space_basis_is_orthonormalised() {
+        // The second candidate leans on the first; the third is independent.
+        let null = NullSpace::from_directions(vec![
+            vec![2.0, 0.0, 0.0],
+            vec![1.0, 3.0, 0.0],
+            vec![0.0, 0.0, 4.0],
+        ]);
+        assert_eq!(null.dimension(), 3);
+
+        let mut vector = vec![7.0, -1.0, 2.0];
+        null.project_out(&mut vector);
+        // The three span everything, so nothing survives.
+        for value in vector {
+            assert!(value.abs() < 1e-12, "{value} survived a complete basis");
+        }
+    }
+
+    /// A dependent candidate states a span rather than a basis, and keeping it
+    /// would normalise numerical noise into an arbitrary extra direction.
+    #[test]
+    fn a_dependent_candidate_is_dropped_rather_than_kept() {
+        let null = NullSpace::from_directions(vec![
+            vec![1.0, 0.0, 0.0],
+            vec![-3.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+        ]);
+        assert_eq!(null.dimension(), 2);
+
+        let mut vector = vec![1.0, 1.0, 5.0];
+        null.project_out(&mut vector);
+        assert!(vector[0].abs() < 1e-12);
+        assert!(vector[1].abs() < 1e-12);
+        assert!((vector[2] - 5.0).abs() < 1e-12);
     }
 
     /// Reported when the operator is not positive definite, rather than

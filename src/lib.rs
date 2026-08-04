@@ -31,9 +31,12 @@
 //!    single reference-element table of basis values and gradients at quadrature
 //!    points serves every element in the mesh.
 //!
-//! This first increment solves the steady case only. Transient time stepping and
-//! solid stress-strain are later additions to the same [`Equation`] trait, not
-//! rewrites of it.
+//! Transient time stepping and solid stress-strain were later additions to the
+//! same [`Equation`] trait rather than rewrites of it, which is the claim the
+//! design was making and the only way to check it was to make them: the
+//! hyperbolic path added a numerical flux and a time integrator, and
+//! [`LinearElasticity`] added nothing at all beyond a flux -- it is the first
+//! equation whose flux couples its variables, and the assembly did not notice.
 
 pub mod reference {
     pub mod dubiner;
@@ -51,6 +54,7 @@ pub mod mesh {
 
 pub mod equation {
     pub mod advection;
+    pub mod elasticity;
     pub mod equation;
     pub mod euler;
     pub mod poisson;
@@ -67,8 +71,8 @@ pub mod solver {
 }
 
 pub use crate::solver::{
-    cg::CgReport,
-    driver::{solve_steady, SteadyOptions},
+    cg::{CgReport, NullSpace},
+    driver::{rigid_body_modes, solve_steady, solve_steady_with_null_space, SteadyOptions},
     residual::LdgOperator,
     limiter::{Positivity, PositivityLimiter, SlopeLimiter},
     solution::Solution,
@@ -79,6 +83,7 @@ pub use crate::solver::{
 
 pub use crate::equation::{
     advection::{LinearAdvection, Transport},
+    elasticity::{free_surface, roller, LinearElasticity, PlaneState, Traction},
     euler::{Euler, Inflow, Outflow, Primitive, Regime, SlipWall, SteadyInflow},
     equation::Equation,
     poisson::{Laplace, Poisson},

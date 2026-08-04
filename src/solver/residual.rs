@@ -278,6 +278,50 @@ impl<'a, const N: usize, E: Equation<N>> LdgOperator<'a, N, E> {
             })
     }
 
+    /// Whether the operator sends `candidate` to (numerically) zero.
+    ///
+    /// [`is_singular`](Self::is_singular) reads the condition table, which is
+    /// enough for a scalar problem -- one variable, so a tag either pins the
+    /// level or does not. It is **not** enough once conditions are per-variable:
+    /// a solid held by rollers on its left and right edges has a non-zero
+    /// `alpha` on every tag, so the table says the problem is well posed, while
+    /// vertical translation is entirely unconstrained. Conjugate gradient then
+    /// runs to its iteration cap and returns a best iterate whose only symptom
+    /// is `converged: false`.
+    ///
+    /// This asks the operator instead. It costs one application per candidate --
+    /// three, against the thousands a solve takes -- and needs no bookkeeping
+    /// about which component is held on which face, so it is right for rollers,
+    /// partial constraints and anything added later.
+    ///
+    /// The verdict is a *ratio*, against what the operator does to a generic
+    /// vector of the same size. An absolute threshold would be a different test
+    /// at every stiffness, since the operator norm scales with the material.
+    ///
+    /// # Panics
+    /// If `candidate` is not [`len`](Self::len) long.
+    pub fn annihilates(&mut self, candidate: &[f64]) -> bool {
+        assert_eq!(candidate.len(), self.len(), "candidate has the wrong length");
+
+        let mut applied = vec![0.0; self.len()];
+        self.apply(candidate, &mut applied);
+        let response = applied.iter().fold(0.0f64, |worst, v| worst.max(v.abs()));
+
+        // A deterministic probe, so the verdict reproduces exactly.
+        let mut probe = vec![0.0; self.len()];
+        let mut state = 0x9e3779b97f4a7c15u64;
+        for value in &mut probe {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *value = ((state >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0;
+        }
+        self.apply(&probe, &mut applied);
+        let scale = applied.iter().fold(0.0f64, |worst, v| worst.max(v.abs()));
+
+        response <= 1e-8 * scale
+    }
+
     /// An element's own block of the operator, `n_modes` square, row-major.
     ///
     /// This is the element's stiffness plus its face penalties -- an
@@ -335,6 +379,36 @@ impl<'a, const N: usize, E: Equation<N>> LdgOperator<'a, N, E> {
     /// diffusion solve -- is a function of `q`, and recomputing it outside would
     /// duplicate this module.
     pub fn gradient(&self) -> &[f64] {
+        &self.gradient
+    }
+
+    /// Recovers `q = grad u` for a *converged* solution, and returns it.
+    ///
+    /// [`gradient`](Self::gradient) is not this. That accessor exposes a work
+    /// buffer, and after a steady solve the last thing it saw was a conjugate
+    /// gradient search direction with the boundary data suppressed -- wrong in
+    /// two ways at once, and wrong in a way that looks like slightly-off stress
+    /// near the supports rather than like a bug.
+    ///
+    /// This runs the auxiliary solve once more against the answer, with the data
+    /// included, which is the `q` the equation's flux is a function of. It is the
+    /// physically meaningful output of a diffusive solve -- the heat flux, the
+    /// strain -- and there is nowhere else it can correctly come from.
+    ///
+    /// # Panics
+    /// If `solution` is not [`len`](Self::len) long.
+    pub fn recover_gradient(&mut self, solution: &[f64]) -> &[f64] {
+        assert_eq!(solution.len(), self.len(), "solution has the wrong length");
+        recover::<N>(
+            self.mesh,
+            self.reference,
+            solution,
+            self.boundary_map,
+            &self.conditions,
+            true,
+            self.time,
+            &mut self.gradient,
+        );
         &self.gradient
     }
 
